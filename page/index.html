@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Marvis 本地网关</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="hd">
+    <div class="logo" aria-hidden="true">M</div>
+    <div>
+      <h1>Marvis 本地网关</h1>
+      <p class="sub">用你的 Marvis 余额，给所有 agent 反代</p>
+    </div>
+  </header>
+
+  <section class="card" id="status-card">
+    <div class="row">
+      <span class="dot" id="dot"></span>
+      <strong id="status-title">正在读取用量…</strong>
+    </div>
+    <p class="muted" id="status-detail">&nbsp;</p>
+  </section>
+
+  <section class="card">
+    <h2>今日用量（Magpie 侧）</h2>
+    <div class="stats">
+      <div><span class="num" id="calls">—</span><span class="lab">调用</span></div>
+      <div><span class="num" id="errors">—</span><span class="lab">错误</span></div>
+      <div><span class="num" id="tokens">—</span><span class="lab">Tokens</span></div>
+      <div><span class="num" id="cost">—</span><span class="lab">费用</span></div>
+    </div>
+    <p class="muted tiny" id="usage-note"></p>
+  </section>
+
+  <section class="card">
+    <h2>网关控制台</h2>
+    <p class="muted">账号登录、模型开关、请求日志、出票状态都在控制台里。点下面的按钮会在本页直接打开。</p>
+    <button id="open-console" class="btn" type="button">打开网关控制台 →</button>
+    <p class="muted tiny" id="console-url">http://127.0.0.1:8088/</p>
+  </section>
+
+  <section class="card">
+    <h2>怎么开始</h2>
+    <ol class="steps">
+      <li>确保网关已启动（<code>run.bat</code>），这个页面和控制台都靠它。</li>
+      <li>在控制台用手机 QQ 登录一次账号——没登录时发请求会报 503。</li>
+      <li>在 Magpie 里给供应商 <code>marvis-proxy</code> 加一个账号（key 留空即可）。</li>
+      <li>选一个模型，比如 <code>deepseek-v4-1-flash-261017</code>，就能用了。</li>
+    </ol>
+  </section>
+</body>
+</html>
