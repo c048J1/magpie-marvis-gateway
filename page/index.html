@@ -37,10 +37,22 @@
   </section>
 
   <section class="card">
-    <h2>网关控制台</h2>
-    <p class="muted">账号登录、模型开关、请求日志、出票状态都在控制台里。点下面的按钮会在本页直接打开。</p>
-    <button id="open-console" class="btn" type="button">打开网关控制台 →</button>
+    <h2>网关控制台 <button id="help-toggle" class="help-btn" type="button" title="出问题了？点我看排查步骤" aria-label="出问题了？点我看排查步骤">?</button></h2>
+    <p class="muted">账号登录、请求日志、出票状态都在控制台里。Magpie 的沙箱不让它在本页直接打开（会白屏），所以点按钮只是把网址复制好，你粘到浏览器地址栏打开就行。</p>
+    <button id="open-console" class="btn" type="button">复制控制台网址 ⧉</button>
     <p class="muted tiny" id="console-url">http://127.0.0.1:8088/</p>
+    <p class="copied" id="copy-tip" role="status" aria-live="polite"></p>
+
+    <div id="help-panel" class="help-panel" hidden>
+      <p class="help-lead">页面报错或模型连不上？按顺序查：</p>
+      <ol class="help-steps">
+        <li>先确认网关在跑：双击项目里的 <b>启动网关.bat</b>，黑窗口别关。</li>
+        <li>浏览器打开 <b>http://127.0.0.1:8088/</b> → 账号池 → 加号 → 用<b>手机 QQ</b> 授权登录一次（微信容易封控）。</li>
+        <li>额度页这行如果显红字，照着红字做；"连不上网关"就是第 1 步没做。</li>
+        <li>还不行，点上面的按钮复制网址，粘到浏览器打开控制台，看"概览"页的账号数是不是 ≥1、P95 延迟和错误率。</li>
+      </ol>
+      <p class="help-foot">本插件不读也不改你的 Magpie 配置，只用公开接口接本地网关。</p>
+    </div>
   </section>
 
   <section class="card">
