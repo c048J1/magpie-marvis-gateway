@@ -1,27 +1,72 @@
-await magpie.ready
+// 这个页面运行在 Magpie 的沙箱 iframe 里。
+// 规则：任何一步都不能抛出未接住的错误，否则 Magpie 会显示「此页面已停止工作」。
+// 所以全部逻辑包在 async IIFE + try/catch 里，连 magpie 对象是否存在都先判断。
 
 const $ = (id) => document.getElementById(id)
+const setText = (id, text) => {
+  const el = $(id)
+  if (el) el.textContent = text
+}
 const fmtNum = (n) =>
   typeof n !== "number" ? "—" : n >= 1000000 ? (n / 1000000).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n)
 
-// 今日用量：magpie 侧只给调用数/错误/token/费用等公开信息，读不到密钥。
+// 「打开网关控制台」按钮——不依赖 magpie，先绑好，保证一定能用。
 try {
-  const s = await magpie.read("usage:summary", { period: "today" })
-  $("calls").textContent = fmtNum(s.calls)
-  $("errors").textContent = fmtNum(s.errors)
-  $("tokens").textContent = fmtNum(s.tokens)
-  $("cost").textContent = typeof s.cost === "number" ? "$" + s.cost.toFixed(2) : "—"
-  $("status-title").textContent = "插件已连接"
-  $("status-detail").textContent = "网关地址 127.0.0.1:8088 · 账号状态请在控制台查看"
-  $("dot").classList.add("ok")
-  const top = (s.models || []).slice(0, 3).map((m) => m.model || m.id).filter(Boolean)
-  if (top.length) $("usage-note").textContent = "常用模型：" + top.join("、")
+  const btn = $("open-console")
+  if (btn) {
+    btn.addEventListener("click", () => {
+      try {
+        window.location.href = "http://127.0.0.1:8088/"
+      } catch (e) {
+        // 沙箱可能拦跳转，忽略即可，不让它冒泡成未接住错误
+      }
+    })
+  }
+  setText("console-url", "http://127.0.0.1:8088/")
 } catch (e) {
-  $("status-title").textContent = "读不到用量"
-  $("status-detail").textContent = "这不影响网关使用，去控制台看账号和请求日志即可。"
+  // 忽略
 }
 
-// 沙箱页面不能 fetch 网关，但可以把自己跳转到控制台，由框架接管显示。
-$("open-console").addEventListener("click", () => {
-  window.location.href = "http://127.0.0.1:8088/"
-})
+;(async () => {
+  try {
+    // bridge.js 可能没加载成功，先判断对象在不在
+    if (typeof magpie === "undefined") {
+      setText("status-title", "页面环境未就绪")
+      setText("status-detail", "请用 Magpie 打开本页；独立浏览器里读不到用量，但网关不受影响。")
+      return
+    }
+
+    // 等 bridge 就绪（magpie.ready 可能是 Promise，也可能 undefined）
+    try {
+      if (magpie.ready && typeof magpie.ready.then === "function") await magpie.ready
+    } catch (e) {
+      // ready 失败也继续往下走，尽量渲染
+    }
+
+    // 今日用量：magpie 侧只给调用数/错误/token/费用等公开信息，读不到密钥。
+    try {
+      const s = await magpie.read("usage:summary", { period: "today" })
+      setText("calls", fmtNum(s.calls))
+      setText("errors", fmtNum(s.errors))
+      setText("tokens", fmtNum(s.tokens))
+      setText("cost", typeof s.cost === "number" ? "$" + s.cost.toFixed(2) : "—")
+      setText("status-title", "插件已连接")
+      setText("status-detail", "网关地址 127.0.0.1:8088 · 账号状态请在控制台查看")
+      const dot = $("dot")
+      if (dot) dot.classList.add("ok")
+      const top = (s.models || []).slice(0, 3).map((m) => m.model || m.id).filter(Boolean)
+      if (top.length) setText("usage-note", "常用模型：" + top.join("、"))
+    } catch (e) {
+      setText("status-title", "读不到用量")
+      setText("status-detail", "这不影响网关使用，去控制台看账号和请求日志即可。")
+    }
+  } catch (e) {
+    // 兜底：任何意外都只写文案，绝不抛出
+    try {
+      setText("status-title", "页面初始化失败")
+      setText("status-detail", "不影响网关使用，去控制台查看即可。")
+    } catch (e2) {
+      // 忽略
+    }
+  }
+})()
