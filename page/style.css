@@ -57,3 +57,31 @@ code {
   font-size: 12px; padding: 1px 5px; border-radius: 4px;
   background: rgba(127,127,127,.18);
 }
+
+/* 问号：排查面板开关 */
+.help-btn {
+  appearance: none; cursor: pointer; vertical-align: middle;
+  width: 18px; height: 18px; line-height: 16px;
+  border: 1px solid var(--accent); border-radius: 50%;
+  background: transparent; color: var(--accent);
+  font: inherit; font-size: 12px; font-weight: 700;
+  padding: 0; margin-left: 2px;
+}
+.help-btn:hover { background: var(--accent); color: #fff; }
+
+/* 复制成功提示 */
+.copied { min-height: 1em; margin: 6px 0 0; font-size: 12px; color: #2fae65; }
+.copied:empty { display: none; }
+
+/* 排查面板 */
+.help-panel {
+  margin-top: 12px; padding: 12px 14px;
+  border: 1px solid var(--magpie-accent, rgba(128,128,128,.3));
+  border-radius: 9px; background: rgba(127,127,127,.07);
+  font-size: 12.5px;
+}
+.help-panel[hidden] { display: none; }
+.help-lead { margin: 0 0 8px; font-weight: 600; opacity: .9; }
+.help-steps { margin: 0; padding-left: 18px; opacity: .82; }
+.help-steps li { margin: 5px 0; }
+.help-foot { margin: 10px 0 0; font-size: 11px; opacity: .5; }
