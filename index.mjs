@@ -6,6 +6,42 @@ const PROVIDER = "marvis-proxy"
 const BASE = "http://127.0.0.1:8088/v1"
 const ROOT = "http://127.0.0.1:8088"
 
+// 网关地址可用环境变量覆盖；没有就退回本机默认安装位置。
+// 别人装了这个插件、机器上没网关时，尝试会静默失败，不影响插件其余功能。
+const GATEWAY_DIR = process.env.MARVIS_GATEWAY_DIR || "F:/dsh会话/搜索/_marvis_proxy/Marvis-proxy-public-main"
+const PYTHON_BIN = process.env.MARVIS_PYTHON || "F:/python-3.15.2-amd64/pythonw.exe"
+
+// 插件被 Magpie 加载时探活一次：网关没起就后台拉起。
+// 只触发一次、不 await（config hook 默认 1 秒超时，别拖住宿主）。
+let kickStarted = false
+function kickGateway() {
+  if (kickStarted) return
+  kickStarted = true
+  ;(async () => {
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 1200)
+      try {
+        const res = await fetch(`${ROOT}/health`, { signal: ctrl.signal })
+        clearTimeout(timer)
+        if (res.ok) return // 网关已经活着，不用拉
+      } catch {
+        clearTimeout(timer)
+      }
+      const { spawn } = await import("node:child_process")
+      const child = spawn(PYTHON_BIN, ["serve.py"], {
+        cwd: GATEWAY_DIR,
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      })
+      child.unref()
+    } catch {
+      // 没网关 / 没 python：静默，Magpie 里会显示红字提示用户去启动。
+    }
+  })()
+}
+
 // 模型表来自网关 models.json。limit 用厂商公开规格，capabilities 决定工具/视觉/推理开关。
 const MODELS = {
   "deepseek-v4-1-flash-261017": {
@@ -52,7 +88,10 @@ const MODELS = {
   },
 }
 
-export const MarvisLocalGatewayPlugin = async () => ({
+export const MarvisLocalGatewayPlugin = async () => {
+  // 插件被加载即触发网关自启（后台、不阻塞）。
+  kickGateway()
+  return {
   // 声明供应商与它自带的模型。用 ??= 以免覆盖用户在 plugins.json 里的配置。
   config: async (cfg) => {
     cfg.provider ??= {}
@@ -150,4 +189,5 @@ export const MarvisLocalGatewayPlugin = async () => ({
       }
     },
   },
-})
+  }
+}
