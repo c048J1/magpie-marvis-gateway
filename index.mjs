@@ -87,33 +87,66 @@ export const MarvisLocalGatewayPlugin = async () => ({
         },
       }
     },
-    // Magpie 自己的钩子：把网关侧的账号状态与今日请求数显示在账号卡片上。
+    // Magpie 自己的钩子：把网关侧的钱包余额、账号状态、今日请求显示在账号卡片和额度页。
     // 网关 /admin/* 在 admin_token 为空时本机免鉴权。
     async usage() {
       try {
-        const [hRes, uRes] = await Promise.all([
+        const [hRes, wRes, uRes] = await Promise.all([
           fetch(`${ROOT}/health`),
+          fetch(`${ROOT}/admin/wallet`),
           fetch(`${ROOT}/admin/usage?days=1`),
         ])
         if (!hRes.ok) throw new Error(`health ${hRes.status}`)
         const h = await hRes.json()
+        const w = wRes.ok ? await wRes.json() : null
         const u = uRes.ok ? await uRes.json() : null
+
         const active = h?.accounts?.active ?? 0
+        const cooling = h?.accounts?.cooling ?? 0
+        const expired = h?.accounts?.expired ?? 0
         const req = u?.total?.requests ?? 0
+
+        // 没账号就是 red error：Magpie 会把这行标红，替代 windows 显示。
+        // 不设 signIn —— 那是给真正走登录流程的供应商用的，咱这账号 key 随便填，
+        // 标了会误导用户去 Magpie 里重新登录（其实要去网关控制台加 QQ 号）。
+        const error = active
+          ? ""
+          : "网关还没登录账号：打开控制台用手机 QQ 登录一次（微信不行）"
+
+        const fmt = (n) =>
+          n >= 100000000 ? (n / 100000000).toFixed(2) + "亿"
+          : n >= 10000 ? (n / 10000).toFixed((n / 10000) % 1 === 0 ? 0 : 1) + "万"
+          : String(n)
+
+        const windows = []
+        // 钱包余额：给 amount + limit + unit，Magpie 自己按比值画进度条和百分比。
+        // 不传 used —— 文档明确说厂商没给就别传，传 0 会被当成"已用 0%"而不是"不知道"。
+        // aside:true —— 网关钱包是给人看的展示，不该参与 Magpie 的路由权重。
+        if (w?.ok && typeof w.total === "number" && w.total > 0) {
+          windows.push({
+            name: "Marvis 钱包余额",
+            amount: w.avail,
+            limit: w.total,
+            unit: "token",
+            display: `剩 ${fmt(w.avail)} / 共 ${fmt(w.total)} token`,
+            aside: true,
+          })
+        }
+        windows.push({
+          name: "今日请求",
+          display: `${req} 次`,
+          aside: true,
+        })
+
         return {
           user: "Marvis 本地网关",
-          plan: `账号 ${active} 个在线`,
-          error: active ? "" : "网关还没有登录账号：打开控制台用手机 QQ 登录一次",
-          windows: [
-            {
-              name: "今日请求",
-              display: `${req} 次`,
-              aside: true, // 只展示，不参与路由（网关用量不代表模型额度）
-            },
-          ],
+          plan: `账号 ${active} 在线 · ${cooling} 冷却 · ${expired} 过期`,
+          error,
+          windows,
         }
       } catch (e) {
-        return { error: `连不上网关（${e.message}）：先启动 run.bat` }
+        // 网关没起来也走红字 error，别标 signIn（原因同上）。
+        return { error: `连不上网关：先启动网关（run.bat）。${e.message}` }
       }
     },
   },
