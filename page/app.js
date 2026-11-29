@@ -10,6 +10,13 @@ const setText = (id, text) => {
 const fmtNum = (n) =>
   typeof n !== "number" ? "—" : n >= 1000000 ? (n / 1000000).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n)
 
+// 任何 bridge 调用都可能一直不返回，超时就当读不到，绝不让页面卡在「读取中…」
+const withTimeout = (p, ms) =>
+  Promise.race([
+    Promise.resolve(p),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
+  ])
+
 // 「打开网关控制台」按钮——不依赖 magpie，先绑好，保证一定能用。
 try {
   const btn = $("open-console")
@@ -38,14 +45,16 @@ try {
 
     // 等 bridge 就绪（magpie.ready 可能是 Promise，也可能 undefined）
     try {
-      if (magpie.ready && typeof magpie.ready.then === "function") await magpie.ready
+      if (magpie.ready && typeof magpie.ready.then === "function") {
+        try { await withTimeout(magpie.ready, 4000) } catch (e) { /* 超时继续渲染 */ }
+      }
     } catch (e) {
       // ready 失败也继续往下走，尽量渲染
     }
 
     // 今日用量：magpie 侧只给调用数/错误/token/费用等公开信息，读不到密钥。
     try {
-      const s = await magpie.read("usage:summary", { period: "today" })
+      const s = await withTimeout(magpie.read("usage:summary", { period: "today" }), 6000)
       setText("calls", fmtNum(s.calls))
       setText("errors", fmtNum(s.errors))
       setText("tokens", fmtNum(s.tokens))
@@ -59,6 +68,10 @@ try {
     } catch (e) {
       setText("status-title", "读不到用量")
       setText("status-detail", "这不影响网关使用，去控制台看账号和请求日志即可。")
+      setText("calls", "—")
+      setText("errors", "—")
+      setText("tokens", "—")
+      setText("cost", "—")
     }
   } catch (e) {
     // 兜底：任何意外都只写文案，绝不抛出
