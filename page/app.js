@@ -17,19 +17,60 @@ const withTimeout = (p, ms) =>
     new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms)),
   ])
 
-// 「打开网关控制台」按钮——不依赖 magpie，先绑好，保证一定能用。
+// 「复制控制台网址」按钮——不依赖 magpie，先绑好，保证一定能用。
+// 沙箱 iframe 里直接跳转会白屏，所以改成复制到剪贴板，让用户粘到浏览器地址栏。
+const CONSOLE_URL = "http://127.0.0.1:8088/"
 try {
   const btn = $("open-console")
   if (btn) {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
+      let done = false
+      // 现代剪贴板 API
       try {
-        window.location.href = "http://127.0.0.1:8088/"
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(CONSOLE_URL)
+          done = true
+        }
       } catch (e) {
-        // 沙箱可能拦跳转，忽略即可，不让它冒泡成未接住错误
+        // 沙箱可能禁用剪贴板，走下面的降级
+      }
+      // 降级：临时 textarea + execCommand('copy')
+      if (!done) {
+        try {
+          const ta = document.createElement("textarea")
+          ta.value = CONSOLE_URL
+          ta.style.position = "fixed"
+          ta.style.opacity = "0"
+          document.body.appendChild(ta)
+          ta.select()
+          done = document.execCommand("copy")
+          document.body.removeChild(ta)
+        } catch (e) {
+          done = false
+        }
+      }
+      setText("copy-tip", done
+        ? "已复制网址，粘到浏览器地址栏打开就行。"
+        : `复制被浏览器拦了，请手动选中这个网址：${CONSOLE_URL}`)
+    })
+  }
+  setText("console-url", CONSOLE_URL)
+
+  // 问号排查面板开关
+  const helpBtn = $("help-toggle")
+  const helpPanel = $("help-panel")
+  if (helpBtn && helpPanel) {
+    helpBtn.addEventListener("click", () => {
+      try {
+        const open = helpPanel.hidden
+        helpPanel.hidden = !open
+        helpBtn.textContent = open ? "×" : "?"
+        helpBtn.setAttribute("aria-expanded", String(open))
+      } catch (e) {
+        // 忽略
       }
     })
   }
-  setText("console-url", "http://127.0.0.1:8088/")
 } catch (e) {
   // 忽略
 }
@@ -68,10 +109,6 @@ try {
     } catch (e) {
       setText("status-title", "读不到用量")
       setText("status-detail", "这不影响网关使用，去控制台看账号和请求日志即可。")
-      setText("calls", "—")
-      setText("errors", "—")
-      setText("tokens", "—")
-      setText("cost", "—")
     }
   } catch (e) {
     // 兜底：任何意外都只写文案，绝不抛出
