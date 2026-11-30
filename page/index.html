@@ -46,22 +46,22 @@
     <div id="help-panel" class="help-panel" hidden>
       <p class="help-lead">页面报错或模型连不上？按顺序查：</p>
       <ol class="help-steps">
-        <li>先确认网关在跑：双击项目里的 <b>启动网关.bat</b>，黑窗口别关。</li>
-        <li>浏览器打开 <b>http://127.0.0.1:8088/</b> → 账号池 → 加号 → 用<b>手机 QQ</b> 授权登录一次（微信容易封控）。</li>
-        <li>额度页这行如果显红字，照着红字做；"连不上网关"就是第 1 步没做。</li>
-        <li>还不行，点上面的按钮复制网址，粘到浏览器打开控制台，看"概览"页的账号数是不是 ≥1、P95 延迟和错误率。</li>
+        <li><b>先重启一次电脑</b>——网关是开机自动跑的，重启后它会自己起来，这一步能解决大部分问题。</li>
+        <li>还不行，点上面的按钮复制网址，粘到浏览器打开 <b>http://127.0.0.1:8088/</b> → 账号池 → 加号 → 用<b>手机 QQ</b> 授权登录一次（微信容易封控）。</li>
+        <li>额度页这行如果显红字，照着红字做；"连不上网关"说明网关没起来，回到第 1 步。</li>
+        <li>实在不行，打开网关文件夹，双击 <b>run.bat</b>，黑窗口别关，再回到这个页面。</li>
       </ol>
-      <p class="help-foot">本插件不读也不改你的 Magpie 配置，只用公开接口接本地网关。</p>
+      <p class="help-foot">本插件不读也不改你的 Magpie 配置，账号只存在你自己电脑上。</p>
     </div>
   </section>
 
   <section class="card">
     <h2>怎么开始</h2>
     <ol class="steps">
-      <li>确保网关已启动（<code>run.bat</code>），这个页面和控制台都靠它。</li>
-      <li>在控制台用手机 QQ 登录一次账号——没登录时发请求会报 503。</li>
-      <li>在 Magpie 里给供应商 <code>marvis-proxy</code> 加一个账号（key 留空即可）。</li>
-      <li>选一个模型，比如 <code>deepseek-v4-1-flash-261017</code>，就能用了。</li>
+      <li>重启一次电脑，网关会在后台自己起来（你不用手动开）。</li>
+      <li>在控制台（点上面的按钮复制网址）用手机 QQ 登录一次账号。</li>
+      <li>在喜鹊里给"Marvis 本地网关"加个账号，key 填 <code>local</code> 或留空。</li>
+      <li>选一个模型就能聊了，比如 <code>deepseek-v4-1-flash-261017</code>。</li>
     </ol>
   </section>
 </body>
