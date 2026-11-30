@@ -1,46 +1,106 @@
 // Marvis 本地网关 → Magpie 中转插件
-// 网关地址：http://127.0.0.1:8088（纯 Python 标准库，兼容 OpenAI chat completions）
-// 前置：网关先跑起来（run.bat / python serve.py），并在控制台登录一次 QQ 账号。
+// 网关：http://127.0.0.1:8088（Python 标准库，兼容 OpenAI chat completions）
+// 前置：机器上有一份网关项目（serve.py）+ Python 3.8+，具体看仓库 README。
+// 插件加载时会探活网关，没起就自动后台拉起；别人机器上没装则静默跳过。
+
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+import { homedir } from "node:os"
+import { spawn, spawnSync } from "node:child_process"
 
 const PROVIDER = "marvis-proxy"
 const BASE = "http://127.0.0.1:8088/v1"
 const ROOT = "http://127.0.0.1:8088"
 
-// 网关地址可用环境变量覆盖；没有就退回本机默认安装位置。
-// 别人装了这个插件、机器上没网关时，尝试会静默失败，不影响插件其余功能。
-const GATEWAY_DIR = process.env.MARVIS_GATEWAY_DIR || "F:/dsh会话/搜索/_marvis_proxy/Marvis-proxy-public-main"
-const PYTHON_BIN = process.env.MARVIS_PYTHON || "F:/python-3.15.2-amd64/pythonw.exe"
+// ---------- 网关自启（仿 workbuddy 的 ensureDaemon 模式，通用版）----------
+// 插件被 Magpie 加载时探活一次：网关健康就复用，否则后台拉起常驻进程。
+// 别人机器上没网关/没 Python 时静默跳过，绝不影响插件其余功能。
 
-// 插件被 Magpie 加载时探活一次：网关没起就后台拉起。
-// 只触发一次、不 await（config hook 默认 1 秒超时，别拖住宿主）。
+// 探活：不只是 200，还要确认是咱们的网关（有 models + uskey），
+// 防止 8088 被别的程序占了却误当成网关。
+async function probeGateway(ms = 1200) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), ms)
+  try {
+    const res = await fetch(`${ROOT}/health`, { signal: ctrl.signal })
+    if (!res.ok) return false
+    const d = await res.json()
+    return d?.ok === true && Array.isArray(d.models) && !!d.uskey
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// 找网关项目目录：环境变量 > 插件目录附近 > 常见下载位置
+function findGatewayDir() {
+  const env = process.env.MARVIS_GATEWAY_DIR
+  if (env && existsSync(join(env, "serve.py"))) return env
+  const here = typeof __dirname !== "undefined" ? __dirname : process.cwd()
+  const guesses = [
+    join(here, "_marvis_proxy", "Marvis-proxy-public-main"),
+    join(here, "..", "_marvis_proxy", "Marvis-proxy-public-main"),
+    join(here, "..", "..", "Marvis-proxy-public-main"),
+    join(homedir(), "Downloads", "Marvis-proxy-public-main"),
+    join(homedir(), "Downloads", "Marvis-proxy-public"),
+    join(homedir(), "Documents", "Marvis-proxy-public-main"),
+    join(homedir(), "marvis-proxy"),
+  ]
+  for (const g of guesses) if (existsSync(join(g, "serve.py"))) return g
+  return null
+}
+
+// 找 Python：环境变量 > 常见安装路径（existsSync，不依赖 spawn）> PATH > py -3
+function findPython() {
+  const env = process.env.MARVIS_PYTHON
+  if (env && existsSync(env)) return { bin: env, args: [] }
+  // 官方安装包常见位置：C:\Python3xx、%LOCALAPPDATA%\Programs\Python\Python3xx
+  const dirs = []
+  for (const v of ["313", "312", "311", "310", "39", "314", "315"]) {
+    dirs.push(`C:\\Python${v}\\pythonw.exe`, `C:\\Python${v}\\python.exe`)
+    if (process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, "Programs", "Python", `Python${v}`, "pythonw.exe"))
+  }
+  for (const p of dirs) if (existsSync(p)) return { bin: p, args: [] }
+  for (const name of ["pythonw.exe", "python.exe", "pythonw", "python"]) {
+    const r = spawnSync(name, ["-c", "import sys"], { windowsHide: true, timeout: 3000 })
+    if (r.status === 0) return { bin: name, args: [] }
+  }
+  const py = spawnSync("py", ["-3", "-c", "import sys"], { windowsHide: true, timeout: 3000 })
+  if (py.status === 0) return { bin: "py", args: ["-3"] }
+  return null
+}
+
 let kickStarted = false
-function kickGateway() {
+function ensureGateway() {
   if (kickStarted) return
   kickStarted = true
   ;(async () => {
     try {
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), 1200)
-      try {
-        const res = await fetch(`${ROOT}/health`, { signal: ctrl.signal })
-        clearTimeout(timer)
-        if (res.ok) return // 网关已经活着，不用拉
-      } catch {
-        clearTimeout(timer)
-      }
-      const { spawn } = await import("node:child_process")
-      const child = spawn(PYTHON_BIN, ["serve.py"], {
-        cwd: GATEWAY_DIR,
+      if (await probeGateway()) return // 网关健康，直接复用，不重复拉
+    } catch {}
+    const dir = findGatewayDir()
+    const py = findPython()
+    if (!dir || !py) return // 没装网关/Python：静默，Magpie 里会显示红字引导
+    try {
+      const child = spawn(py.bin, [...py.args, "serve.py"], {
+        cwd: dir,
         detached: true,
         stdio: "ignore",
         windowsHide: true,
+        env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
       })
       child.unref()
-    } catch {
-      // 没网关 / 没 python：静默，Magpie 里会显示红字提示用户去启动。
-    }
+      // 拉起后短暂轮询等就绪（后台进行，不阻塞插件加载，最多 ~5 秒）
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 500))
+        if (await probeGateway(600)) break
+      }
+    } catch {}
   })()
 }
+
+ensureGateway()
 
 // 模型表来自网关 models.json。limit 用厂商公开规格，capabilities 决定工具/视觉/推理开关。
 const MODELS = {
@@ -89,8 +149,6 @@ const MODELS = {
 }
 
 export const MarvisLocalGatewayPlugin = async () => {
-  // 插件被加载即触发网关自启（后台、不阻塞）。
-  kickGateway()
   return {
   // 声明供应商与它自带的模型。用 ??= 以免覆盖用户在 plugins.json 里的配置。
   config: async (cfg) => {
