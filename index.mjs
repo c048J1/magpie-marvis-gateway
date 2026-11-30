@@ -4,9 +4,14 @@
 // 插件加载时会探活网关，没起就自动后台拉起；别人机器上没装则静默跳过。
 
 import { existsSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
 import { spawn, spawnSync } from "node:child_process"
+
+// 插件自己所在的目录。ESM 下没有 __dirname，不能用 process.cwd()
+// （Magpie 可能从别的工作目录加载插件），必须从 import.meta.url 反推。
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 
 const PROVIDER = "marvis-proxy"
 const BASE = "http://127.0.0.1:8088/v1"
@@ -37,7 +42,7 @@ async function probeGateway(ms = 1200) {
 function findGatewayDir() {
   const env = process.env.MARVIS_GATEWAY_DIR
   if (env && existsSync(join(env, "serve.py"))) return env
-  const here = typeof __dirname !== "undefined" ? __dirname : process.cwd()
+  const here = PLUGIN_DIR
   const guesses = [
     join(here, "_marvis_proxy", "Marvis-proxy-public-main"),
     join(here, "..", "_marvis_proxy", "Marvis-proxy-public-main"),
