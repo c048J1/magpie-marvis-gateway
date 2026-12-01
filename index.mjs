@@ -3,10 +3,10 @@
 // 前置：机器上有一份网关项目（serve.py）+ Python 3.8+，具体看仓库 README。
 // 插件加载时会探活网关，没起就自动后台拉起；别人机器上没装则静默跳过。
 
-import { existsSync } from "node:fs"
+import { existsSync, readdirSync, appendFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { spawn, spawnSync } from "node:child_process"
 
 // 插件自己所在的目录。ESM 下没有 __dirname，不能用 process.cwd()
@@ -20,6 +20,14 @@ const ROOT = "http://127.0.0.1:8088"
 // ---------- 网关自启（仿 workbuddy 的 ensureDaemon 模式，通用版）----------
 // 插件被 Magpie 加载时探活一次：网关健康就复用，否则后台拉起常驻进程。
 // 别人机器上没网关/没 Python 时静默跳过，绝不影响插件其余功能。
+
+// 自启诊断日志：写到系统临时目录，出问题能看出卡在哪一步。
+// 只是诊断用，正常时没有副作用，随时可删。
+function logAutostart(msg) {
+  try {
+    appendFileSync(join(tmpdir(), "marvis-gateway-autostart.log"), `[${new Date().toISOString()}] ${msg}\n`)
+  } catch {}
+}
 
 // 探活：不只是 200，还要确认是咱们的网关（有 models + uskey），
 // 防止 8088 被别的程序占了却误当成网关。
@@ -38,7 +46,9 @@ async function probeGateway(ms = 1200) {
   }
 }
 
-// 找网关项目目录：环境变量 > 插件目录附近 > 常见下载位置
+// 找网关项目目录：环境变量 > 插件目录附近 > 常见下载位置 > 各盘浅层扫描
+// 关键：Magpie 从 GitHub 装的插件运行在它自己的缓存目录里，
+// 插件目录附近根本不会有网关，所以必须有盘符扫描兜底。
 function findGatewayDir() {
   const env = process.env.MARVIS_GATEWAY_DIR
   if (env && existsSync(join(env, "serve.py"))) return env
@@ -50,9 +60,63 @@ function findGatewayDir() {
     join(homedir(), "Downloads", "Marvis-proxy-public-main"),
     join(homedir(), "Downloads", "Marvis-proxy-public"),
     join(homedir(), "Documents", "Marvis-proxy-public-main"),
+    join(homedir(), "Desktop", "Marvis-proxy-public-main"),
+    join(homedir(), "Desktop", "Marvis-proxy-public"),
     join(homedir(), "marvis-proxy"),
   ]
   for (const g of guesses) if (existsSync(join(g, "serve.py"))) return g
+  return scanGateway()
+}
+
+// 盘符扫描兜底：根下浅层找名字带 marvis / proxy 的目录，
+// 再往下一层看有没有 serve.py。限制目录数量，避免卡住插件加载。
+function scanGateway() {
+  const skip = new Set([
+    "windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+    "system volume information", "appdata", "node_modules", ".git", "perflogs",
+    "recovery", "intel", "amd64", "temp", "tmp", "users", "wsl", "msys64",
+  ])
+  let count = 0
+  const hasServe = (p) => {
+    try { return existsSync(join(p, "serve.py")) } catch { return false }
+  }
+  // 命中关键词的目录，连它下面一层一起看
+  const checkDeep = (p) => {
+    if (hasServe(p)) return p
+    try {
+      for (const s of readdirSync(p, { withFileTypes: true })) {
+        if (s.isDirectory() && hasServe(join(p, s.name))) return join(p, s.name)
+      }
+    } catch {}
+    return null
+  }
+  const walk = (dir, depth) => {
+    if (count > 3000) return null
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return null }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue
+      const n = e.name.toLowerCase()
+      if (skip.has(n)) continue
+      count++
+      const full = join(dir, e.name)
+      // 名字像网关 → 深挖
+      if (n.includes("marvis") || n.includes("proxy")) {
+        const hit = checkDeep(full)
+        if (hit) return hit
+      }
+      // 浅层继续下探（最多 3 层）
+      if (depth < 2) {
+        const r = walk(full, depth + 1)
+        if (r) return r
+      }
+    }
+    return null
+  }
+  for (const d of ["C", "D", "E", "F", "G"]) {
+    const r = walk(`${d}:\\`, 0)
+    if (r) return r
+  }
   return null
 }
 
@@ -73,6 +137,19 @@ function findPython() {
   }
   const py = spawnSync("py", ["-3", "-c", "import sys"], { windowsHide: true, timeout: 3000 })
   if (py.status === 0) return { bin: "py", args: ["-3"] }
+  // 兜底：扫各盘根下一层，找名字以 python 开头的目录（比如 F:\python-3.15.2-amd64）
+  for (const d of ["C", "D", "E", "F", "G"]) {
+    let entries
+    try { entries = readdirSync(`${d}:\\`, { withFileTypes: true }) } catch { continue }
+    for (const e of entries) {
+      if (!e.isDirectory() || !e.name.toLowerCase().startsWith("python")) continue
+      const base = join(`${d}:\\`, e.name)
+      for (const exe of ["pythonw.exe", "python.exe"]) {
+        const p = join(base, exe)
+        if (existsSync(p)) return { bin: p, args: [] }
+      }
+    }
+  }
   return null
 }
 
@@ -82,11 +159,20 @@ function ensureGateway() {
   kickStarted = true
   ;(async () => {
     try {
-      if (await probeGateway()) return // 网关健康，直接复用，不重复拉
+      if (await probeGateway()) {
+        logAutostart("gateway already healthy, reuse")
+        return // 网关健康，直接复用，不重复拉
+      }
     } catch {}
+    logAutostart(`plugin_dir=${PLUGIN_DIR}`)
     const dir = findGatewayDir()
     const py = findPython()
-    if (!dir || !py) return // 没装网关/Python：静默，Magpie 里会显示红字引导
+    logAutostart(`gateway_dir=${dir || "NOT FOUND"} python=${py ? py.bin : "NOT FOUND"}`)
+    if (!dir || !py) {
+      // 没装网关/Python：静默，Magpie 里会显示红字引导
+      logAutostart("skip: gateway or python not found")
+      return
+    }
     try {
       const child = spawn(py.bin, [...py.args, "serve.py"], {
         cwd: dir,
@@ -96,12 +182,18 @@ function ensureGateway() {
         env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
       })
       child.unref()
+      logAutostart(`spawned pid=${child.pid} cwd=${dir}`)
       // 拉起后短暂轮询等就绪（后台进行，不阻塞插件加载，最多 ~5 秒）
       for (let i = 0; i < 10; i++) {
         await new Promise((r) => setTimeout(r, 500))
-        if (await probeGateway(600)) break
+        if (await probeGateway(600)) {
+          logAutostart("gateway ready after spawn")
+          break
+        }
       }
-    } catch {}
+    } catch (e) {
+      logAutostart(`spawn error: ${e?.message || e}`)
+    }
   })()
 }
 
