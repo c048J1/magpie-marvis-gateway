@@ -3,7 +3,8 @@
 // 前置：机器上有一份网关项目（serve.py）+ Python 3.8+，具体看仓库 README。
 // 插件加载时会探活网关，没起就自动后台拉起；别人机器上没装则静默跳过。
 
-import { existsSync, readdirSync, appendFileSync } from "node:fs"
+import { existsSync, readdirSync, appendFileSync, mkdirSync, copyFileSync, readFileSync, writeFileSync } from "node:fs"
+import { inflateRawSync } from "node:zlib"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { homedir, tmpdir } from "node:os"
@@ -46,12 +47,186 @@ async function probeGateway(ms = 1200) {
   }
 }
 
-// 找网关项目目录：环境变量 > 插件目录附近 > 常见下载位置 > 各盘浅层扫描
+// ---------- 自带运行时：填个地址就装好（不用装 Python、不用下载网关）----------
+// 插件仓库里带一个 runtime.zip（便携 Python + 网关源码，约 12MB）。
+// 首次加载时解压到本机 %LOCALAPPDATA%\marvis-gateway，再从已装的 Marvis 客户端
+// 抠出 3 个 DLL，然后直接起网关。用户要做的只剩：装客户端、手机扫码登录。
+
+const RUNTIME_DIR =
+  process.env.MARVIS_HOME ||
+  join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "marvis-gateway")
+const RUNTIME_GATEWAY = join(RUNTIME_DIR, "gateway")
+const RUNTIME_PYTHON = join(RUNTIME_DIR, "python", "pythonw.exe")
+const RUNTIME_ZIP = join(PLUGIN_DIR, "runtime.zip")
+const DLL_NAMES = ["beacon_wrapper.dll", "qimei.dll", "beacon_sdk.dll"]
+
+let installTried = false
+
+// 找本机的 Marvis 客户端安装目录（只读，不改它）
+function findMarvisClient() {
+  for (const d of ["C", "D", "E", "F", "G", "H"]) {
+    for (const pf of ["Program Files", "Program Files (x86)"]) {
+      const appDir = `${d}:\\${pf}\\Tencent\\Marvis\\Application`
+      if (!existsSync(appDir)) continue
+      try {
+        for (const ver of readdirSync(appDir)) {
+          const native = join(appDir, ver, "win32-native")
+          if (existsSync(join(native, "beacon_wrapper.dll"))) return { dir: native, ver }
+        }
+      } catch {}
+    }
+  }
+  return null
+}
+
+// 整目录复制（DLL 之间有依赖，只拷 3 个关键文件可能缺依赖）
+function copyDirAll(src, dst) {
+  let n = 0
+  mkdirSync(dst, { recursive: true })
+  let entries
+  try {
+    entries = readdirSync(src, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const f of entries) {
+    const s = join(src, f.name)
+    const d = join(dst, f.name)
+    if (f.isDirectory()) {
+      n += copyDirAll(s, d)
+      continue
+    }
+    try {
+      copyFileSync(s, d)
+      n++
+    } catch {}
+  }
+  return n
+}
+
+// 找本机已有的另一个网关副本里的 native（客户端卸载了也能用）
+function findGatewayNative() {
+  const cands = [
+    process.env.MARVIS_GATEWAY_DIR,
+    join(PLUGIN_DIR, "_marvis_proxy", "Marvis-proxy-public-main"),
+    join(PLUGIN_DIR, "..", "_marvis_proxy", "Marvis-proxy-public-main"),
+    join(PLUGIN_DIR, "..", "..", "_marvis_proxy", "Marvis-proxy-public-main"),
+    join(homedir(), "Downloads", "Marvis-proxy-public-main"),
+    join(homedir(), "Desktop", "Marvis-proxy-public-main"),
+    join(homedir(), "marvis-proxy"),
+  ]
+  for (const c of cands) {
+    if (!c) continue
+    const nat = join(c, "native")
+    try {
+      for (const ver of readdirSync(nat)) {
+        const d = join(nat, ver, "win32-native")
+        if (existsSync(join(d, "beacon_wrapper.dll"))) return { dir: d, ver }
+      }
+    } catch {}
+  }
+  return null
+}
+
+// 备好 DLL：客户端 > 本机已有副本；都复制整个目录
+function extractDlls(gatewayDir) {
+  const target = join(gatewayDir, "native")
+  try {
+    for (const ver of readdirSync(target)) {
+      if (existsSync(join(target, ver, "win32-native", "beacon_wrapper.dll"))) return true
+    }
+  } catch {}
+  const client = findMarvisClient()
+  if (client) {
+    const n = copyDirAll(client.dir, join(target, client.ver, "win32-native"))
+    logAutostart(`dlls copied from client ${client.dir} (${n} files)`)
+    if (n > 0) return true
+  }
+  const other = findGatewayNative()
+  if (other) {
+    const n = copyDirAll(other.dir, join(target, other.ver, "win32-native"))
+    logAutostart(`dlls copied from ${other.dir} (${n} files)`)
+    if (n > 0) return true
+  }
+  logAutostart("no marvis client and no existing native dir; skip dll copy")
+  return false
+}
+
+// 纯 JS 解 zip（只依赖 node 自带的 zlib），不需要系统装什么、也不调用外部程序
+function unzipTo(zipPath, destDir) {
+  const buf = readFileSync(zipPath)
+  let eocd = -1
+  const minPos = Math.max(0, buf.length - 65558)
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i
+      break
+    }
+  }
+  if (eocd < 0) throw new Error("zip 结构不对，找不到目录区")
+  const count = buf.readUInt16LE(eocd + 10)
+  let off = buf.readUInt32LE(eocd + 16)
+  let written = 0
+  for (let i = 0; i < count; i++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) break
+    const method = buf.readUInt16LE(off + 10)
+    const compSize = buf.readUInt32LE(off + 20)
+    const nameLen = buf.readUInt16LE(off + 28)
+    const extraLen = buf.readUInt16LE(off + 30)
+    const commentLen = buf.readUInt16LE(off + 32)
+    const localOff = buf.readUInt32LE(off + 42)
+    const name = buf.toString("utf8", off + 46, off + 46 + nameLen)
+    off += 46 + nameLen + extraLen + commentLen
+    if (name.endsWith("/")) continue
+    const lnameLen = buf.readUInt16LE(localOff + 26)
+    const lextraLen = buf.readUInt16LE(localOff + 28)
+    const dataStart = localOff + 30 + lnameLen + lextraLen
+    const raw = buf.subarray(dataStart, dataStart + compSize)
+    const data = method === 0 ? raw : inflateRawSync(raw)
+    const out = join(destDir, name)
+    mkdirSync(dirname(out), { recursive: true })
+    writeFileSync(out, data)
+    written++
+  }
+  return written
+}
+
+// 解压 runtime.zip 并备好 DLL；已装过就直接返回
+function installRuntime() {
+  if (existsSync(join(RUNTIME_GATEWAY, "serve.py")) && existsSync(RUNTIME_PYTHON)) {
+    extractDlls(RUNTIME_GATEWAY)
+    return RUNTIME_GATEWAY
+  }
+  if (installTried) return null
+  installTried = true
+  if (!existsSync(RUNTIME_ZIP)) {
+    logAutostart("runtime.zip not found in plugin dir")
+    return null
+  }
+  try {
+    mkdirSync(RUNTIME_DIR, { recursive: true })
+    const n = unzipTo(RUNTIME_ZIP, RUNTIME_DIR)
+    logAutostart(`extracted ${n} files to ${RUNTIME_DIR}`)
+    if (!existsSync(join(RUNTIME_GATEWAY, "serve.py"))) return null
+    extractDlls(RUNTIME_GATEWAY)
+    return RUNTIME_GATEWAY
+  } catch (e) {
+    logAutostart(`install error: ${e?.message || e}`)
+    return null
+  }
+}
+
+// 找网关项目目录：环境变量 > 插件自带运行时 > 插件目录附近 > 常见下载位置 > 各盘浅层扫描
 // 关键：Magpie 从 GitHub 装的插件运行在它自己的缓存目录里，
 // 插件目录附近根本不会有网关，所以必须有盘符扫描兜底。
 function findGatewayDir() {
   const env = process.env.MARVIS_GATEWAY_DIR
   if (env && existsSync(join(env, "serve.py"))) return env
+  // 已经解压过运行时（以后每次启动走这里，秒开）
+  if (existsSync(join(RUNTIME_GATEWAY, "serve.py"))) {
+    extractDlls(RUNTIME_GATEWAY)
+    return RUNTIME_GATEWAY
+  }
   const here = PLUGIN_DIR
   const guesses = [
     join(here, "_marvis_proxy", "Marvis-proxy-public-main"),
@@ -65,7 +240,10 @@ function findGatewayDir() {
     join(homedir(), "marvis-proxy"),
   ]
   for (const g of guesses) if (existsSync(join(g, "serve.py"))) return g
-  return scanGateway()
+  const scanned = scanGateway()
+  if (scanned) return scanned
+  // 常见位置和盘符扫描都没找到 → 解压插件自带的运行时（填地址即用的兜底）
+  return installRuntime()
 }
 
 // 盘符扫描兜底：根下浅层找名字带 marvis / proxy 的目录，
@@ -122,6 +300,8 @@ function scanGateway() {
 
 // 找 Python：环境变量 > 常见安装路径（existsSync，不依赖 spawn）> PATH > py -3
 function findPython() {
+  // 插件自带运行时优先，用户不用自己装 Python
+  if (existsSync(RUNTIME_PYTHON)) return { bin: RUNTIME_PYTHON, args: [] }
   const env = process.env.MARVIS_PYTHON
   if (env && existsSync(env)) return { bin: env, args: [] }
   // 官方安装包常见位置：C:\Python3xx、%LOCALAPPDATA%\Programs\Python\Python3xx
