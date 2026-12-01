@@ -1,20 +1,35 @@
 {
   "name": "magpie-marvis-local-gateway",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "把本地 Marvis 网关接进 Magpie，用 Marvis 余额给 agent 反代；自带运行时，填地址即装好",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "page", "runtime.zip", "autostart-setup.ps1"],
-  "keywords": ["magpie", "opencode", "marvis", "gateway", "openai-compatible"],
+  "files": [
+    "index.mjs",
+    "page",
+    "runtime.zip",
+    "autostart-setup.ps1"
+  ],
+  "keywords": [
+    "magpie",
+    "opencode",
+    "marvis",
+    "gateway",
+    "openai-compatible"
+  ],
   "license": "MIT",
   "magpie": {
     "page": {
       "title": "Marvis 网关",
       "file": "page/index.html",
       "icon": "page/icon.svg",
-      "titles": { "zh": "Marvis 网关" }
+      "titles": {
+        "zh": "Marvis 网关"
+      }
     },
-    "permissions": ["usage:summary"],
+    "permissions": [
+      "usage:summary"
+    ],
     "maxConcurrency": 4
   }
 }
