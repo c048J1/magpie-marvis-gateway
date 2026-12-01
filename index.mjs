@@ -3,7 +3,7 @@
 // 前置：机器上有一份网关项目（serve.py）+ Python 3.8+，具体看仓库 README。
 // 插件加载时会探活网关，没起就自动后台拉起；别人机器上没装则静默跳过。
 
-import { existsSync, readdirSync, appendFileSync, mkdirSync, copyFileSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, appendFileSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, rmdirSync, statSync } from "node:fs"
 import { inflateRawSync } from "node:zlib"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -334,6 +334,32 @@ function findPython() {
 }
 
 let kickStarted = false
+
+// 跨实例启动锁。Magpie 会同时加载插件好几次，每个实例都判断"网关没起"就各拉一个 python，
+// 几个进程抢 8088 端口，抢到的留下、抢不到的自己退出——能跑，但脏。
+// 用目录做原子锁（mkdir 成功才算拿到），只让第一个去启动，其余等它起来。
+// 锁目录超过 90 秒视为残留（上个进程崩了没释放），直接接管。
+const LOCK_DIR = join(tmpdir(), "marvis-gateway-start.lock")
+
+function acquireLock() {
+  try {
+    const st = statSync(LOCK_DIR)
+    if (Date.now() - st.mtimeMs > 90_000) {
+      try { rmdirSync(LOCK_DIR) } catch {}
+    }
+  } catch {}
+  try {
+    mkdirSync(LOCK_DIR)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function releaseLock() {
+  try { rmdirSync(LOCK_DIR) } catch {}
+}
+
 function ensureGateway() {
   if (kickStarted) return
   kickStarted = true
@@ -345,34 +371,66 @@ function ensureGateway() {
       }
     } catch {}
     logAutostart(`plugin_dir=${PLUGIN_DIR}`)
-    const dir = findGatewayDir()
-    const py = findPython()
-    logAutostart(`gateway_dir=${dir || "NOT FOUND"} python=${py ? py.bin : "NOT FOUND"}`)
-    if (!dir || !py) {
-      // 没装网关/Python：静默，Magpie 里会显示红字引导
-      logAutostart("skip: gateway or python not found")
-      return
-    }
-    try {
-      const child = spawn(py.bin, [...py.args, "serve.py"], {
-        cwd: dir,
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-        env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-      })
-      child.unref()
-      logAutostart(`spawned pid=${child.pid} cwd=${dir}`)
-      // 拉起后短暂轮询等就绪（后台进行，不阻塞插件加载，最多 ~5 秒）
-      for (let i = 0; i < 10; i++) {
+
+    // 别的实例正在启动：等它起来，不重复拉进程
+    if (!acquireLock()) {
+      logAutostart("another instance is starting, waiting")
+      for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 500))
-        if (await probeGateway(600)) {
-          logAutostart("gateway ready after spawn")
-          break
-        }
+        try {
+          if (await probeGateway(700)) {
+            logAutostart("gateway ready (started by another instance)")
+            return
+          }
+        } catch {}
       }
-    } catch (e) {
-      logAutostart(`spawn error: ${e?.message || e}`)
+      logAutostart("waited 10s but gateway still down, take over")
+      if (!acquireLock()) return
+    } else {
+      logAutostart("lock acquired")
+    }
+
+    try {
+      // 拿到锁后再探一次：可能刚好在等锁期间别人已经起好了
+      try {
+        if (await probeGateway(700)) {
+          logAutostart("gateway up after lock, skip spawn")
+          return
+        }
+      } catch {}
+
+      const dir = findGatewayDir()
+      const py = findPython()
+      logAutostart(`gateway_dir=${dir || "NOT FOUND"} python=${py ? py.bin : "NOT FOUND"}`)
+      if (!dir || !py) {
+        // 没装网关/Python：静默，Magpie 里会显示红字引导
+        logAutostart("skip: gateway or python not found")
+        return
+      }
+      try {
+        const child = spawn(py.bin, [...py.args, "serve.py"], {
+          cwd: dir,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+        })
+        child.unref()
+        logAutostart(`spawned pid=${child.pid} cwd=${dir}`)
+        // 拉起后短暂轮询等就绪（后台进行，不阻塞插件加载，最多 ~5 秒）
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 500))
+          if (await probeGateway(600)) {
+            logAutostart("gateway ready after spawn")
+            break
+          }
+        }
+      } catch (e) {
+        logAutostart(`spawn error: ${e?.message || e}`)
+      }
+    } finally {
+      // 等就绪后再放锁，避免别的实例在"已 spawn 但还没起好"的窗口里又拉一个
+      releaseLock()
     }
   })()
 }
