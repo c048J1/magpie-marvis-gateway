@@ -107,6 +107,7 @@ function copyDirAll(src, dst) {
 // 找本机已有的另一个网关副本里的 native（客户端卸载了也能用）
 function findGatewayNative() {
   const cands = [
+    
     process.env.MARVIS_GATEWAY_DIR,
     join(PLUGIN_DIR, "_marvis_proxy", "Marvis-proxy-public-main"),
     join(PLUGIN_DIR, "..", "_marvis_proxy", "Marvis-proxy-public-main"),
