@@ -3,7 +3,7 @@
 // 前置：机器上有一份网关项目（serve.py）+ Python 3.8+，具体看仓库 README。
 // 插件加载时会探活网关，没起就自动后台拉起；别人机器上没装则静默跳过。
 
-import { existsSync, readdirSync, appendFileSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, rmdirSync, statSync } from "node:fs"
+import { existsSync, readdirSync, appendFileSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, rmSync, statSync } from "node:fs"
 import { inflateRawSync } from "node:zlib"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -107,7 +107,6 @@ function copyDirAll(src, dst) {
 // 找本机已有的另一个网关副本里的 native（客户端卸载了也能用）
 function findGatewayNative() {
   const cands = [
-    
     process.env.MARVIS_GATEWAY_DIR,
     join(PLUGIN_DIR, "_marvis_proxy", "Marvis-proxy-public-main"),
     join(PLUGIN_DIR, "..", "_marvis_proxy", "Marvis-proxy-public-main"),
@@ -334,23 +333,45 @@ function findPython() {
   return null
 }
 
-let kickStarted = false
+// 网关健康缓存：刚确认过活着就 60 秒内不再探活，避免每个请求都多花时间。
+let lastHealthyAt = 0
+// 正在进行的启动，让并发调用共用同一次启动。
+let starting = null
 
 // 跨实例启动锁。Magpie 会同时加载插件好几次，每个实例都判断"网关没起"就各拉一个 python，
-// 几个进程抢 8088 端口，抢到的留下、抢不到的自己退出——能跑，但脏。
-// 用目录做原子锁（mkdir 成功才算拿到），只让第一个去启动，其余等它起来。
-// 锁目录超过 90 秒视为残留（上个进程崩了没释放），直接接管。
+// 几个进程抢 8088 端口。用目录做原子锁（mkdir 成功才算拿到），只让第一个去启动。
+// 锁里写持有者 pid：持有者进程没了、或锁超过 30 秒，就立刻接管，绝不会卡死在"有人在启动"。
 const LOCK_DIR = join(tmpdir(), "marvis-gateway-start.lock")
+const LOCK_OWNER = join(LOCK_DIR, "owner.json")
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e?.code === "EPERM" // 进程在，只是没权限碰
+  }
+}
 
 function acquireLock() {
   try {
     const st = statSync(LOCK_DIR)
-    if (Date.now() - st.mtimeMs > 90_000) {
-      try { rmdirSync(LOCK_DIR) } catch {}
+    const age = Date.now() - st.mtimeMs
+    let stale = age > 30_000
+    if (!stale) {
+      try {
+        const o = JSON.parse(readFileSync(LOCK_OWNER, "utf8"))
+        if (o?.pid && !pidAlive(o.pid)) stale = true // 持有者已经死了，马上接管
+      } catch {}
+    }
+    if (stale) {
+      logAutostart(`stale lock (age=${Math.round(age / 1000)}s), take over`)
+      try { rmSync(LOCK_DIR, { recursive: true, force: true }) } catch {}
     }
   } catch {}
   try {
     mkdirSync(LOCK_DIR)
+    try { writeFileSync(LOCK_OWNER, JSON.stringify({ pid: process.pid, at: Date.now() })) } catch {}
     return true
   } catch {
     return false
@@ -358,85 +379,100 @@ function acquireLock() {
 }
 
 function releaseLock() {
-  try { rmdirSync(LOCK_DIR) } catch {}
+  try { rmSync(LOCK_DIR, { recursive: true, force: true }) } catch {}
 }
 
-function ensureGateway() {
-  if (kickStarted) return
-  kickStarted = true
-  ;(async () => {
-    try {
-      if (await probeGateway()) {
-        logAutostart("gateway already healthy, reuse")
-        return // 网关健康，直接复用，不重复拉
-      }
-    } catch {}
-    logAutostart(`plugin_dir=${PLUGIN_DIR}`)
-
-    // 别的实例正在启动：等它起来，不重复拉进程
-    if (!acquireLock()) {
-      logAutostart("another instance is starting, waiting")
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 500))
-        try {
-          if (await probeGateway(700)) {
-            logAutostart("gateway ready (started by another instance)")
-            return
-          }
-        } catch {}
-      }
-      logAutostart("waited 10s but gateway still down, take over")
-      if (!acquireLock()) return
-    } else {
-      logAutostart("lock acquired")
+// 可重复调用：网关活着就直接用，死了就再拉起来。
+// 插件加载时调一次，之后每次发请求、每次看额度也会调——中途挂了能自愈。
+async function ensureGateway() {
+  if (Date.now() - lastHealthyAt < 60_000) return true
+  try {
+    if (await probeGateway(1200)) {
+      lastHealthyAt = Date.now()
+      return true
     }
+  } catch {}
 
+  if (starting) {
+    await starting
+    return Date.now() - lastHealthyAt < 60_000
+  }
+
+  starting = (async () => {
     try {
-      // 拿到锁后再探一次：可能刚好在等锁期间别人已经起好了
+      if (!acquireLock()) {
+        // 别的实例正在启动：等它起来，不重复拉进程
+        logAutostart("another instance is starting, waiting")
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 500))
+          try {
+            if (await probeGateway(700)) {
+              lastHealthyAt = Date.now()
+              logAutostart("gateway ready (started by another instance)")
+              return
+            }
+          } catch {}
+        }
+        logAutostart("waited 10s but gateway still down, give up this round")
+        return
+      }
+
       try {
+        logAutostart(`plugin_dir=${PLUGIN_DIR}`)
+        // 拿到锁后再探一次：可能刚好在等锁期间别人已经起好了
         if (await probeGateway(700)) {
+          lastHealthyAt = Date.now()
           logAutostart("gateway up after lock, skip spawn")
           return
         }
-      } catch {}
-
-      const dir = findGatewayDir()
-      const py = findPython()
-      logAutostart(`gateway_dir=${dir || "NOT FOUND"} python=${py ? py.bin : "NOT FOUND"}`)
-      if (!dir || !py) {
-        // 没装网关/Python：静默，Magpie 里会显示红字引导
-        logAutostart("skip: gateway or python not found")
-        return
-      }
-      try {
-        const child = spawn(py.bin, [...py.args, "serve.py"], {
-          cwd: dir,
-          detached: true,
-          stdio: "ignore",
-          windowsHide: true,
-          env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-        })
-        child.unref()
-        logAutostart(`spawned pid=${child.pid} cwd=${dir}`)
-        // 拉起后短暂轮询等就绪（后台进行，不阻塞插件加载，最多 ~5 秒）
-        for (let i = 0; i < 10; i++) {
-          await new Promise((r) => setTimeout(r, 500))
-          if (await probeGateway(600)) {
-            logAutostart("gateway ready after spawn")
-            break
-          }
+        const dir = findGatewayDir()
+        const py = findPython()
+        logAutostart(`gateway_dir=${dir || "NOT FOUND"} python=${py ? py.bin : "NOT FOUND"}`)
+        if (!dir || !py) {
+          // 没装网关/Python：静默，Magpie 里会显示红字引导
+          logAutostart("skip: gateway or python not found")
+          return
         }
-      } catch (e) {
-        logAutostart(`spawn error: ${e?.message || e}`)
+        try {
+          const child = spawn(py.bin, [...py.args, "serve.py"], {
+            cwd: dir,
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+            env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+          })
+          child.unref()
+          logAutostart(`spawned pid=${child.pid} cwd=${dir}`)
+          // 拉起后轮询等就绪（最多 ~10 秒）
+          for (let i = 0; i < 20; i++) {
+            await new Promise((r) => setTimeout(r, 500))
+            if (await probeGateway(600)) {
+              lastHealthyAt = Date.now()
+              logAutostart("gateway ready after spawn")
+              return
+            }
+          }
+          logAutostart("spawned but never became ready")
+        } catch (e) {
+          logAutostart(`spawn error: ${e?.message || e}`)
+        }
+      } finally {
+        // 等就绪后再放锁，避免别的实例在"已 spawn 但还没起好"的窗口里又拉一个
+        releaseLock()
       }
+    } catch (e) {
+      logAutostart(`ensure error: ${e?.message || e}`)
     } finally {
-      // 等就绪后再放锁，避免别的实例在"已 spawn 但还没起好"的窗口里又拉一个
-      releaseLock()
+      starting = null
     }
   })()
+
+  await starting
+  return Date.now() - lastHealthyAt < 60_000
 }
 
-ensureGateway()
+// 插件加载时先试一次（不 await，不阻塞 Magpie）
+ensureGateway().catch(() => {})
 
 // 模型表来自网关 models.json。limit 用厂商公开规格，capabilities 决定工具/视觉/推理开关。
 const MODELS = {
@@ -513,6 +549,8 @@ export const MarvisLocalGatewayPlugin = async () => {
       return {
         baseURL: BASE,
         async fetch(input, init) {
+          // 发请求前确认网关在：中途被关掉/崩了会自动拉起来，不用手动开
+          await ensureGateway().catch(() => {})
           const headers = new Headers(init?.headers || {})
           // 网关默认不校验 key；若用户后来在网关里开了 key，就把账号里的 key 带上。
           if (auth?.key) headers.set("authorization", `Bearer ${auth.key}`)
@@ -523,6 +561,8 @@ export const MarvisLocalGatewayPlugin = async () => {
     // Magpie 自己的钩子：把网关侧的钱包余额、账号状态、今日请求显示在账号卡片和额度页。
     // 网关 /admin/* 在 admin_token 为空时本机免鉴权。
     async usage() {
+      // 看额度前也确认网关在，别让用户看到"连不上"
+      await ensureGateway().catch(() => {})
       try {
         const [hRes, wRes, uRes] = await Promise.all([
           fetch(`${ROOT}/health`),
