@@ -191,6 +191,58 @@ function unzipTo(zipPath, destDir) {
   return written
 }
 
+// 自愈：核心模块被误删时从自带 runtime.zip 补回来。
+// 有些清理工具会把 api/cap/core 这些"看起来像依赖"的目录删掉，只留 serve.py，
+// 结果 pythonw 一加载就报 No module named 'api'，网关永远起不来。
+// 每次拉起网关前先补一遍：缺哪个模块补哪个，已有的（含 serve.py/配置/数据）一律不动。
+function repairGatewayModules(dir) {
+  if (!dir || !existsSync(RUNTIME_ZIP)) return false
+  const probes = ["api/admin.py", "cap/wallet.py", "core/pool.py", "core/version.py"]
+  if (probes.every((p) => existsSync(join(dir, p)))) return true
+  try {
+    const buf = readFileSync(RUNTIME_ZIP)
+    let eocd = -1
+    const minPos = Math.max(0, buf.length - 65558)
+    for (let i = buf.length - 22; i >= minPos; i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+    }
+    if (eocd < 0) return false
+    const count = buf.readUInt16LE(eocd + 10)
+    let off = buf.readUInt32LE(eocd + 16)
+    let fixed = 0
+    for (let i = 0; i < count; i++) {
+      if (buf.readUInt32LE(off) !== 0x02014b50) break
+      const method = buf.readUInt16LE(off + 10)
+      const compSize = buf.readUInt32LE(off + 20)
+      const nameLen = buf.readUInt16LE(off + 28)
+      const extraLen = buf.readUInt16LE(off + 30)
+      const commentLen = buf.readUInt16LE(off + 32)
+      const localOff = buf.readUInt32LE(off + 42)
+      const name = buf.toString("utf8", off + 46, off + 46 + nameLen)
+      off += 46 + nameLen + extraLen + commentLen
+      // 只补网关源码模块；python 运行时 / 控制台 / 数据 / 配置一律跳过
+      if (!name.startsWith("gateway/") || name.endsWith("/")) continue
+      const rel = name.slice("gateway/".length)
+      if (!/^(api|cap|core|tools)\//.test(rel)) continue
+      const out = join(dir, rel)
+      if (existsSync(out)) continue
+      const lnameLen = buf.readUInt16LE(localOff + 26)
+      const lextraLen = buf.readUInt16LE(localOff + 28)
+      const dataStart = localOff + 30 + lnameLen + lextraLen
+      const raw = buf.subarray(dataStart, dataStart + compSize)
+      const data = method === 0 ? raw : inflateRawSync(raw)
+      mkdirSync(dirname(out), { recursive: true })
+      writeFileSync(out, data)
+      fixed++
+    }
+    if (fixed) logAutostart(`repaired ${fixed} gateway modules in ${dir}`)
+    return probes.every((p) => existsSync(join(dir, p)))
+  } catch (e) {
+    logAutostart(`repair modules error: ${e?.message || e}`)
+    return false
+  }
+}
+
 // 解压 runtime.zip 并备好 DLL；已装过就直接返回
 function installRuntime() {
   if (existsSync(join(RUNTIME_GATEWAY, "serve.py")) && existsSync(RUNTIME_PYTHON)) {
@@ -428,6 +480,7 @@ async function ensureGateway() {
         const dir = findGatewayDir()
         const py = findPython()
         logAutostart(`gateway_dir=${dir || "NOT FOUND"} python=${py ? py.bin : "NOT FOUND"}`)
+        if (dir) repairGatewayModules(dir)
         if (!dir || !py) {
           // 没装网关/Python：静默，Magpie 里会显示红字引导
           logAutostart("skip: gateway or python not found")
