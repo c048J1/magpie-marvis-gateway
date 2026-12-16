@@ -191,13 +191,14 @@ function unzipTo(zipPath, destDir) {
   return written
 }
 
-// 自愈：核心模块被误删时从自带 runtime.zip 补回来。
-// 有些清理工具会把 api/cap/core 这些"看起来像依赖"的目录删掉，只留 serve.py，
-// 结果 pythonw 一加载就报 No module named 'api'，网关永远起不来。
-// 每次拉起网关前先补一遍：缺哪个模块补哪个，已有的（含 serve.py/配置/数据）一律不动。
+// 自愈：网关源码/控制台被误删时从自带 runtime.zip 补回来。
+// 有些清理工具会把 api/cap/core/console 这些"看起来像依赖"的目录删掉，只留 serve.py，
+// 结果 pythonw 一加载就报 No module named 'api'，网关永远起不来；控制台也会白屏报 index.html 找不到。
+// 每次拉起网关前先补一遍：缺哪个补哪个，已有的（含 serve.py/配置/数据）一律不动。
 function repairGatewayModules(dir) {
   if (!dir || !existsSync(RUNTIME_ZIP)) return false
-  const probes = ["api/admin.py", "cap/wallet.py", "core/pool.py", "core/version.py"]
+  const probes = ["api/admin.py", "cap/wallet.py", "core/pool.py", "core/version.py",
+    "console/static/index.html", "console/static/js/app.js", "console/static/css/console.css"]
   if (probes.every((p) => existsSync(join(dir, p)))) return true
   try {
     const buf = readFileSync(RUNTIME_ZIP)
@@ -220,10 +221,10 @@ function repairGatewayModules(dir) {
       const localOff = buf.readUInt32LE(off + 42)
       const name = buf.toString("utf8", off + 46, off + 46 + nameLen)
       off += 46 + nameLen + extraLen + commentLen
-      // 只补网关源码模块；python 运行时 / 控制台 / 数据 / 配置一律跳过
+      // 只补网关源码 + 控制台静态文件；python 运行时 / 数据 / 配置一律跳过
       if (!name.startsWith("gateway/") || name.endsWith("/")) continue
       const rel = name.slice("gateway/".length)
-      if (!/^(api|cap|core|tools)\//.test(rel)) continue
+      if (!/^(api|cap|core|tools|console)\//.test(rel)) continue
       const out = join(dir, rel)
       if (existsSync(out)) continue
       const lnameLen = buf.readUInt16LE(localOff + 26)
@@ -441,6 +442,12 @@ async function ensureGateway() {
   try {
     if (await probeGateway(1200)) {
       lastHealthyAt = Date.now()
+      // 网关活着也可能被清理工具删掉源码/控制台文件。顺手补一遍，齐全则秒过。
+      // 这样用户下次打开 Magpie（插件加载）就会自动补回，不用手动重装。
+      try {
+        const d = findGatewayDir()
+        if (d) repairGatewayModules(d)
+      } catch {}
       return true
     }
   } catch {}
