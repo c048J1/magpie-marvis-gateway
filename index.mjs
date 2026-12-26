@@ -198,6 +198,7 @@ function unzipTo(zipPath, destDir) {
 function repairGatewayModules(dir) {
   if (!dir || !existsSync(RUNTIME_ZIP)) return false
   const probes = ["api/admin.py", "cap/wallet.py", "core/pool.py", "core/version.py",
+    "cap/marvis_sign.py", "cap/marvis_sdk/bridge.mjs",
     "console/static/index.html", "console/static/js/app.js", "console/static/css/console.css"]
   if (probes.every((p) => existsSync(join(dir, p)))) return true
   try {
